@@ -119,6 +119,12 @@ def _int(value: Any) -> Optional[int]:
 
 
 def _sort_value(row: dict[str, Any], key: str) -> Any:
+    if key == "market_reserve":
+        value = row.get("market_reserve")
+        return value if value is not None else row.get("current")
+    if key == "market_cap":
+        value = row.get("market_cap")
+        return value if value is not None else row.get("fdv")
     return row.get(key)
 
 
@@ -494,6 +500,15 @@ def _tracked(launchpad: Optional[str] = None, now: Optional[int] = None) -> list
             _TRACKED_CACHE.clear()
             _TRACKED_SIGNATURE = signature
 
+    # If the global list is already warm (the overview always builds it), slice
+    # it per launchpad instead of re-running the aggregate. This makes the
+    # first click into any launchpad cheap.
+    if launchpad is not None:
+        global_cached = _TRACKED_CACHE.get(None)
+        if (global_cached is not None and global_cached[1] == signature
+                and clock - global_cached[0] < _TRACKED_CACHE_TTL):
+            return [r for r in global_cached[2] if r["launchpad"] == launchpad]
+
     cached = _TRACKED_CACHE.get(launchpad)
     if cached is not None and cached[1] == signature and clock - cached[0] < _TRACKED_CACHE_TTL:
         return cached[2]
@@ -662,6 +677,31 @@ def fetch_tokens(
         ]
 
     pre_sorted = sort in ("recent_liquid", "recent_liquid_default")
+    priority_sorted = sort in ("priority", "mixed")
+    if priority_sorted:
+        # Default launchpad order: 30-60D, 60-90D, 90-200D, >200D cohorts that
+        # held real D30 liquidity, then everything else. Newest breaks ties.
+        def priority_key(r: dict[str, Any]) -> tuple[Any, ...]:
+            age = now - r["created_ts"]
+            d30 = r.get("liquidity_30d")
+            tier = 4
+            score = r.get("market_reserve")
+            if score is None:
+                score = r.get("current")
+            if age >= 30 * DAY and d30 is not None and float(d30) >= 200.0:
+                if age < 60 * DAY:
+                    tier = 0
+                elif age < 90 * DAY:
+                    tier = 1
+                elif age < 200 * DAY:
+                    tier = 2
+                else:
+                    tier = 3
+                score = d30
+            missing = score is None
+            return (tier, missing, -(float(score) if score is not None else 0.0),
+                    -r["created_ts"])
+        rows = sorted(rows, key=priority_key)
     if pre_sorted:
         # Hydrate the in-memory market snapshot for every candidate (no
         # network calls) so the live reserve is available before filtering.
@@ -718,7 +758,7 @@ def fetch_tokens(
     }
     key = key_map.get(sort, "peak")
 
-    if not interleave and not pre_sorted:
+    if not interleave and not pre_sorted and not priority_sorted:
         nonnull = [r for r in rows if _sort_value(r, key) is not None]
         nulls = [r for r in rows if _sort_value(r, key) is None]
         nonnull.sort(key=lambda r: _sort_value(r, key), reverse=(order == "desc"))
@@ -730,10 +770,10 @@ def fetch_tokens(
     # with page-specific live market fields.
     page_rows = [dict(r) for r in rows[start:start + page_size]]
 
-    # Fill the visible page (bounded) so it renders quickly even on a cold
-    # cache; the background refresher fills the rest.
-    market_cache.ensure_page(_pool_hints(page_rows), budget=5.0)
+    # Serve whatever live-market snapshot is cached and warm the rest behind
+    # the response. Never block a page request on CoinGecko.
     _apply_market_derived(page_rows)
+    market_cache.prefetch(_pool_hints(page_rows), budget=5.0)
 
     out = []
     for r in page_rows:
@@ -927,8 +967,9 @@ def _find_token_row(mint: str, launchpad: Optional[str] = None) -> Optional[dict
         if not row:
             return None
         raw = dict(row)
-        market_cache.ensure_page({mint: raw.get("pool")}, budget=3.0)
+        # Serve cached market values immediately and warm the cache behind.
         _apply_market([raw])
+        market_cache.prefetch({mint: raw.get("pool")}, budget=3.0)
         return raw
     raise last_error  # type: ignore[misc]
 

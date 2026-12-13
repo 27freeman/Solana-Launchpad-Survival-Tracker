@@ -35,11 +35,9 @@
     methodology: null,
     liveCohorts: [],
     liveFindings: [],
-    padTokenCache: {},
-    padTokenCacheAt: {},
-    padTokenInflight: {},
     listCache: {},
     listInflight: {},
+    lpPad: null,
     lpSort: { k: "launchedAt", d: 1 },
   };
 
@@ -142,14 +140,6 @@
     if (d30 >= 5) return "E";
     return "F";
   }
-  function cmpVal(a, b) {
-    if (a == null && b == null) return 0;
-    if (a == null) return 1;
-    if (b == null) return -1;
-    if (typeof a === "number" && typeof b === "number") return a - b;
-    return String(a).localeCompare(String(b));
-  }
-
   /* ── icons (prototype IC set, 15px, 2px line) ──────────────── */
   const IC = {
     skull: '<circle cx="9" cy="12" r="1"/><circle cx="15" cy="12" r="1"/><path d="M8 20v2h8v-2"/><path d="M16 20a2 2 0 0 0 1.56-3.25 8 8 0 1 0-11.12 0A2 2 0 0 0 8 20"/>',
@@ -279,7 +269,7 @@
       `<input id="nav-q" type="search" placeholder="Search tokens" value="${esc(navQuery)}" aria-label="Search tokens">` +
       `<kbd>/</kbd></div>` +
       body +
-      `<div class="foot">Data by CoinGecko API.</div></div>`;
+      `<div class="foot"><a href="https://www.coingecko.com/en/api" target="_blank" rel="noopener noreferrer">Data by CoinGecko</a></div></div>`;
     bindTokenLogos(side);
 
     const navToggle = side.querySelector(".nav-toggle");
@@ -559,67 +549,35 @@
   }
 
   /* ── token access ──────────────────────────────────────────── */
-  const PAD_TOKEN_TTL = CACHE_TTL;
+  const LP_PAGE_SIZE = 25;
 
-  function loadPadTokens(pad) {
-    if (T.padTokenInflight[pad.id]) return T.padTokenInflight[pad.id];
-    const p = (async () => {
-      // Fetch every page for this launchpad, not just the first 200 rows.
-      // Backend contract: /api/tokens?launchpad=<id>&page=<n>&page_size=<1..200>.
-      const PAGE_SIZE = 200;
-      const MAX_PAGES = 100;
-      const fetchPage = async page => {
-        const result = await fetchListJSON(
-          `/api/tokens?launchpad=${encodeURIComponent(pad.id)}&page=${page}&page_size=${PAGE_SIZE}`,
-          CACHE_TTL,
-          12000
-        );
-        if (!Array.isArray(result?.tokens)) throw new Error("Invalid token list response");
-        return result;
-      };
-
-      const first = await fetchPage(1);
-      const total = Number(first.total);
-      const pages = first.pages != null
-        ? Number(first.pages)
-        : (isFinite(total) ? Math.ceil(total / PAGE_SIZE) : 1);
-      const lastPage = Math.min(MAX_PAGES, Math.max(1, pages || 1));
-      const rest = [];
-      for (let page = 2; page <= lastPage; page++) rest.push(fetchPage(page));
-      const batches = [first.tokens, ...(await Promise.all(rest)).map(res => res.tokens)];
-
-      // Dedupe by address and enforce launchpad membership before caching.
-      const seen = new Set();
-      const list = [];
-      batches.forEach(batch => batch.forEach(raw => {
-        const t = liveTok(raw);
-        if (t.launchpad !== pad.id) return;
-        const key = t.address || "";
-        if (key && seen.has(key)) return;
-        if (key) seen.add(key);
-        list.push(t);
-      }));
-      T.padTokenCache[pad.id] = list;
-      T.padTokenCacheAt[pad.id] = Date.now();
-      return list;
-    })().finally(() => { delete T.padTokenInflight[pad.id]; });
-    T.padTokenInflight[pad.id] = p;
-    return p;
+  async function fetchLaunchpadTokens(pad, opts) {
+    const o = opts || {};
+    const params = new URLSearchParams({
+      launchpad: pad.id,
+      page: String(Math.max(1, Number(o.page) || 1)),
+      page_size: String(o.pageSize || LP_PAGE_SIZE),
+      sort: o.sort || "priority",
+      order: o.order || "desc",
+    });
+    if (o.search) params.set("search", o.search);
+    // Bypass the 10-minute list cache: the backend is fast now and each page
+    // must pick up the live-market values warmed by the previous request.
+    const result = await refreshListJSON(
+      "/api/tokens?" + params.toString(), 12000
+    );
+    if (!Array.isArray(result?.tokens)) throw new Error("Invalid token list response");
+    return result;
   }
 
-  async function getPadTokens(pad) {
-    if (T.sample) {
-      return T.data.tokensByPad[pad.id] || [];
-    }
-    const cached = T.padTokenCache[pad.id];
-    if (cached) {
-      // Stale-while-revalidate: show the cached list instantly, refresh behind.
-      if (Date.now() - (T.padTokenCacheAt[pad.id] || 0) > PAD_TOKEN_TTL) {
-        loadPadTokens(pad).catch(() => {});
-      }
-      return cached;
-    }
-    return loadPadTokens(pad);
+  async function fetchLaunchpadTicker(pad) {
+    const result = await fetchListJSON(
+      `/api/tokens?launchpad=${encodeURIComponent(pad.id)}` +
+      "&page=1&page_size=20&sort=market_cap&order=desc",
+      CACHE_TTL,
+      12000
+    ).catch(() => null);
+    return result && Array.isArray(result.tokens) ? result.tokens.map(liveTok) : [];
   }
 
   async function getTokenContext(addr, launchpad) {
@@ -903,12 +861,6 @@
     { label: "Hist. Liq. 14D", key: "liq14d", title: "Historical liquidity at the day 14 checkpoint (stored, not live)" },
     { label: "Hist. Liq. 30D", key: "liq30d", title: "Historical liquidity at the day 30 checkpoint (stored, not live)" },
   ];
-  function interestingCount(t) {
-    if (t.interesting != null) return Number(t.interesting);
-    const th = t.interestThreshold != null ? Number(t.interestThreshold) : 5000;
-    return [t.liq1d, t.liq7d, t.liq14d, t.liq30d]
-      .filter(v => v != null && isFinite(Number(v)) && Number(v) > th).length;
-  }
   function liqCell(value, previous) {
     if (value == null || !isFinite(Number(value))) return dash();
     let cls = "";
@@ -917,24 +869,6 @@
     }
     return `<span class="${cls}">${fmtUSD(value)}</span>`;
   }
-  function tokenVal(t, key) {
-    if (key === "status") return statusLabel(t) + (t.graduated ? " 0" : " 1");
-    if (key === "interest") return interestingCount(t);
-    return t[key];
-  }
-  function filterTokens(tokens, f) {
-    let out = tokens;
-    const q = String(f.search || "").trim().toLowerCase();
-    if (q) {
-      out = out.filter(t => (
-        String(t.symbol || "") + " " +
-        String(t.name || "") + " " +
-        String(t.address || "")
-      ).toLowerCase().indexOf(q) !== -1);
-    }
-    return out;
-  }
-
   function tokenHref(t) {
     const query = t.launchpad ? "?" + new URLSearchParams({ launchpad: t.launchpad }) : "";
     return "#/token/" + encodeURIComponent(t.address) + query;
@@ -995,8 +929,16 @@
   }
 
   async function renderLaunchpad(slug, params) {
-    const pad = T.data && (T.data.pads.find(p => p.id === slug) ||
-      T.data.pads.find(p => String(p.name).toLowerCase() === slug.toLowerCase()));
+    // The nav is always rendered from NAV_LAUNCHPADS, including when the
+    // overview request fails and T.data.pads is empty. Resolve the pad from
+    // the live payload first, then fall back to the static list so a
+    // launchpad click never depends on /api/overview succeeding.
+    const want = String(slug).toLowerCase();
+    const fromData = T.data && (T.data.pads.find(p => p.id === slug) ||
+      T.data.pads.find(p => String(p.name).toLowerCase() === want));
+    const fromNav = NAV_LAUNCHPADS.find(p => p.id === slug) ||
+      NAV_LAUNCHPADS.find(p => String(p.name).toLowerCase() === want);
+    const pad = fromData || fromNav;
     if (!pad) { render404("Launchpad not found"); return; }
 
     setCrumb(`<a href="#/">OVERVIEW</a> / <span class="crumb-lp">${launchpadLogo(pad.id, false)}<span>${esc(String(pad.name).toUpperCase())}</span></span>`);
@@ -1005,26 +947,68 @@
       search: ps.get("q") || "",
       page: Math.max(1, parseInt(ps.get("page") || "1", 10) || 1),
     };
-    const sortKey = ps.get("sort") || "mixed";
+    const sortKey = ps.get("sort") || "priority";
     let sortDir = ps.get("order") || (ps.get("sort") ? "asc" : "desc");
+    const query = String(f.search || "").trim();
+    const per = LP_PAGE_SIZE;
+    const serverSort = sortKey === "mixed" ? "priority" : sortKey;
 
+    // Keep the previous table visible while paging, sorting, or searching.
     const hash = location.hash;
-    pageEl().innerHTML = loadingBlock("Loading tokens…");
-    const all = await getPadTokens(pad).catch(() => null);
+    const keepOld = T.lpPad === pad.id && !!pageEl().querySelector(".lp-tokens-wrap");
+    if (!keepOld) pageEl().innerHTML = loadingBlock("Loading tokens…");
+    T.lpPad = pad.id;
+
+    let result = null;
+    let tickerRows = [];
+    try {
+      const [pageRes, tickerRes] = await Promise.all([
+        fetchLaunchpadTokens(pad, {
+          page: f.page,
+          pageSize: per,
+          sort: serverSort,
+          order: sortDir,
+          search: query,
+        }),
+        fetchLaunchpadTicker(pad),
+      ]);
+      result = pageRes;
+      tickerRows = tickerRes;
+    } catch (_) {
+      result = null;
+    }
     if (location.hash !== hash) return;
-    if (!all) {
+    if (!result) {
       pageEl().innerHTML = `<div class="empty">Couldn’t load tokens. <button type="button" data-retry-tokens>Retry</button></div>`;
       pageEl().querySelector("[data-retry-tokens]").addEventListener("click", () => renderLaunchpad(slug, params));
       return;
     }
+
+    let pages = Math.max(1, Number(result.pages) || 1);
+    if (f.page > pages) {
+      f.page = pages;
+      result = await fetchLaunchpadTokens(pad, {
+        page: f.page, pageSize: per, sort: serverSort, order: sortDir, search: query,
+      }).catch(() => result);
+      if (location.hash !== hash) return;
+      pages = Math.max(1, Number(result.pages) || 1);
+    }
+
+    // A search miss must not wipe the page: keep the unfiltered first page
+    // visible and show a signal above it instead.
+    const notFound = !!query && Number(result.total) === 0;
+    if (notFound) {
+      f.page = 1;
+      result = await fetchLaunchpadTokens(pad, {
+        page: 1, pageSize: per, sort: serverSort, order: sortDir,
+      }).catch(() => result);
+      if (location.hash !== hash) return;
+      pages = Math.max(1, Number(result.pages) || 1);
+    }
+
     // Hard guard: a token may only appear on its own launchpad page.
-    const baseRows = all.filter(t => t.launchpad === pad.id);
-    const matches = filterTokens(baseRows, f);
-    const query = String(f.search || "").trim();
-    const notFound = !!query && matches.length === 0;
-    // A miss must not wipe the page: keep the full launchpad list visible and
-    // show a signal above it instead.
-    const rows = notFound ? baseRows : matches;
+    const rows = (result.tokens || []).map(liveTok).filter(t => t.launchpad === pad.id);
+    f.page = Math.min(f.page, pages);
 
     // A full mint address may belong to another launchpad (or be untracked).
     // Look it up globally so the signal can say which.
@@ -1036,84 +1020,19 @@
       elsewhere = (found || []).find(t => String(t.address || "").toLowerCase() === query.toLowerCase()) || null;
     }
 
-    let col = sortKey === "mixed"
-      ? { key: "mixed", label: "Priority" }
+    let col = sortKey === "mixed" || sortKey === "priority"
+      ? { key: "priority", label: "Priority" }
       : sortKey === "interest"
         ? { key: "interest", label: "Interesting" }
         : (LP_COLS.find(c => c.key === sortKey) || LP_COLS[0]);
-    const per = 25;
 
     const head = `<tr>${LP_COLS.map(c =>
       `<th class="${c.key === col.key ? "a" : ""}" data-k="${c.key}"${c.title ? ` title="${esc(c.title)}"` : ""}>${esc(c.label)}</th>`).join("")}</tr>`;
 
-    // Default order groups tokens by launch age, prioritising cohorts that are
-    // old enough to have a D30 checkpoint and recent enough to still be traded.
-    // Within a cohort, higher liquidity wins. Every token is shown: cohorts
-    // that held real liquidity (>= $200 at D30) come first, and tokens with
-    // little or no liquidity (including younger than 30 days) come last.
-    const sortMixedLiquidity = list => {
-      const num = v => v != null && isFinite(Number(v)) ? Number(v) : null;
-      const REAL_LIQ = 200;           // "real liquidity" for cohort priority
-      const liquid = v => {
-        const n = num(v);
-        return n != null && n >= REAL_LIQ;
-      };
-      const meta = t => {
-        const launched = Date.parse(t.launchedAt);
-        const ageDays = Number.isFinite(launched)
-          ? Math.max(0, (Date.now() - launched) / 86400000)
-          : null;
-        // 0: 30-60D, 1: 60-90D, 2: 90-200D, 3: >200D — each requires real
-        // liquidity at the D30 checkpoint. 4: everything else (younger than
-        // 30 days, or any age that never held real liquidity).
-        let tier = 4;
-        let score = num(t.current) ?? num(t.liq30d) ?? num(t.liq14d)
-          ?? num(t.liq7d) ?? num(t.liq1d);
-        if (ageDays != null && ageDays >= 30 && liquid(t.liq30d)) {
-          if (ageDays < 60) tier = 0;
-          else if (ageDays < 90) tier = 1;
-          else if (ageDays < 200) tier = 2;
-          else tier = 3;
-          score = num(t.liq30d);
-        }
-        return { t, tier, score, launched: Number.isFinite(launched) ? launched : 0 };
-      };
-      return list.map(meta).sort((a, b) => {
-        if (a.tier !== b.tier) return a.tier - b.tier;
-        // Within a cohort, higher liquidity wins; newest breaks ties.
-        if (a.score == null && b.score == null) return b.launched - a.launched;
-        if (a.score == null) return 1;
-        if (b.score == null) return -1;
-        if (a.score !== b.score) return b.score - a.score;
-        return b.launched - a.launched;
-      }).map(x => x.t);
-    };
+    // Rows arrive already ordered and paginated by the backend.
+    const orderedRows = rows;
 
-    const getSortedRows = () => {
-      if (col.key === "mixed") return sortMixedLiquidity(rows);
-      const dir = sortDir === "asc" ? 1 : -1;
-      return rows.slice().sort((a, b) => {
-        const av = tokenVal(a, col.key), bv = tokenVal(b, col.key);
-        // Missing values sink to the bottom in both directions.
-        if (av == null && bv == null) return 0;
-        if (av == null) return 1;
-        if (bv == null) return -1;
-        let c = cmpVal(av, bv);
-        if (c === 0 && col.key === "interest") {
-          const a30 = tokenVal(a, "liq30d"), b30 = tokenVal(b, "liq30d");
-          c = (a30 != null && b30 != null) ? cmpVal(a30, b30) : cmpVal(a.current, b.current);
-        }
-        // Apply the direction to every comparable pair so toggling
-        // ascending/descending always reorders the visible table.
-        return c * dir;
-      });
-    };
-
-    let orderedRows = getSortedRows();
-    let pages = Math.max(1, Math.ceil(orderedRows.length / per));
-    f.page = Math.min(f.page, pages);
-
-    const renderRows = list => list.slice((f.page - 1) * per, f.page * per).map((t, i) => {
+    const renderRows = list => list.map((t, i) => {
       return `<tr class="r" data-href="${esc(tokenHref(t))}">
         <td><span class="rk">${(f.page - 1) * per + i + 1}</span>${tokenBadge(t)}</td>
         <td>${fmtAge(t.launchedAt)}</td>
@@ -1132,7 +1051,7 @@
         <input type="text" id="f-q" placeholder="Search by name, symbol, or mint address" value="${esc(f.search)}" aria-label="Search tokens">
       </div>`;
 
-    const ticker = marketTicker(baseRows);
+    const ticker = marketTicker(tickerRows);
 
     const renderPager = () =>
       `<div class="pg pg-center" data-pager>
@@ -1199,26 +1118,9 @@
     });
     const bindPager = () => pageEl().querySelectorAll("[data-page]").forEach(el => {
       el.addEventListener("click", () => {
-        f.page = Number(el.dataset.page) || 1;
-        draw();
+        update({ page: Number(el.dataset.page) || 1 });
       });
     });
-
-    // Re-sort the already-loaded rows and repaint the table in place. This
-    // keeps column sorting instant and avoids depending on a route re-render.
-    const draw = () => {
-      orderedRows = getSortedRows();
-      pages = Math.max(1, Math.ceil(orderedRows.length / per));
-      f.page = Math.min(f.page, pages);
-      if (tbody) tbody.innerHTML = renderRows(orderedRows) || emptyRow();
-      const pager = pageEl().querySelector("[data-pager]");
-      if (pager) pager.outerHTML = renderPager();
-      pageEl().querySelectorAll("th[data-k]").forEach(h =>
-        h.classList.toggle("a", h.dataset.k === col.key));
-      setListUrl(f);
-      bindRows();
-      bindPager();
-    };
 
     pageEl().querySelectorAll("th[data-k]").forEach(th => {
       th.addEventListener("click", () => {
@@ -1226,8 +1128,7 @@
         if (!next) return;
         sortDir = next === col && sortDir === "desc" ? "asc" : "desc";
         col = next;
-        f.page = 1;
-        draw();
+        update({ page: 1 });
       });
     });
     bindPager();
@@ -2741,7 +2642,7 @@
     renderSidebar();
     if (!T.data) {
       setCrumb("");
-      pageEl().innerHTML = loadingBlock("Syncing with the backend…");
+      pageEl().innerHTML = loadingBlock("Loading tokens…");
       return;
     }
     const { path, params } = parse();
@@ -2778,6 +2679,9 @@
       const row = e.target.closest("tr.r[data-href]");
       if (row) { location.hash = row.dataset.href.replace(/^#/, ""); }
     });
+    // Paint the loading state immediately. route() renders the spinner while
+    // T.data is null, so the page is never blank during the boot requests.
+    await route();
     await load();
     await route();
   }

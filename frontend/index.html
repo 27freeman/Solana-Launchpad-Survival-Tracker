@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="css/style.css?v=23">
+  <link rel="stylesheet" href="css/style.css?v=24">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
 </head>
 
@@ -17,12 +17,17 @@
     <nav class="side" id="side" aria-label="Main navigation"></nav>
     <div class="main">
       <div class="crumb" id="crumb"></div>
-      <div id="page" role="main"></div>
+      <div id="page" role="main">
+        <div class="page-loading" data-page-loading role="status" aria-live="polite" aria-label="Loading tokens">
+          <div class="sp-slot" aria-hidden="true"></div>
+          <div class="sp-label">Loading tokens…</div>
+        </div>
+      </div>
     </div>
   </div>
 
   <script src="js/config.js"></script>
-  <script src="js/app.js?v=12"></script>
+  <script src="js/app.js?v=17"></script>
 </body>
 
 </html>

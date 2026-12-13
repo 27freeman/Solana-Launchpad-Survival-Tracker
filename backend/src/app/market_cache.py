@@ -277,6 +277,26 @@ def ensure_page(pool_hints: dict[str, Optional[str]], budget: float = 5.0) -> No
         pass
 
 
+def prefetch(pool_hints: dict[str, Optional[str]], budget: float = 5.0) -> None:
+    """Schedule a page fill without waiting for it.
+
+    List and detail endpoints use this so a cold live-market cache never
+    blocks the response. Cached values are served immediately; the background
+    fill is available to the next request.
+    """
+    if not pool_hints or not COINGECKO_API_KEY:
+        return
+    if not _PAGE_SLOTS.acquire(blocking=False):
+        return
+    deadline = time.time() + max(0.5, budget)
+    try:
+        future = _PAGE_EXECUTOR.submit(_fill_page, pool_hints, deadline)
+    except RuntimeError:
+        _PAGE_SLOTS.release()
+        return
+    future.add_done_callback(lambda _: _PAGE_SLOTS.release())
+
+
 def _fill_page(pool_hints: dict[str, Optional[str]], deadline: float) -> None:
     now = time.time()
 
