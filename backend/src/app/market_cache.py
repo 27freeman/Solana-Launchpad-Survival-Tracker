@@ -31,7 +31,13 @@ from typing import Any, Optional
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError, ProgrammingError
 
-from .config import COINGECKO_API_KEY, NETWORK
+from .config import (
+    COINGECKO_API_KEY,
+    COINGECKO_PLAN,
+    MARKET_CACHE_BACKGROUND,
+    MARKET_CACHE_MAX_RESOLVE,
+    NETWORK,
+)
 from .coingecko_client import CoingeckoClient
 from .database import engine
 
@@ -39,7 +45,9 @@ BATCH_SIZE = 30                                     # CoinGecko hard limit
 _SUFFIX = f"{NETWORK}_"
 _SCHEMA_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
-TTL_SECONDS = float(os.getenv("MARKET_CACHE_TTL_SECONDS", "600"))
+# The Demo plan is credit-capped: keep snapshots longer by default.
+_TTL_DEFAULT = "3600" if COINGECKO_PLAN == "demo" else "600"
+TTL_SECONDS = float(os.getenv("MARKET_CACHE_TTL_SECONDS", _TTL_DEFAULT))
 NEGATIVE_TTL_SECONDS = float(os.getenv("MARKET_CACHE_NEGATIVE_TTL_SECONDS", "600"))
 REFRESH_INTERVAL_SECONDS = float(os.getenv("MARKET_REFRESH_INTERVAL_SECONDS", "60"))
 
@@ -165,6 +173,66 @@ def snapshot(mints) -> dict[str, dict[str, Any]]:
         return {m: dict(_CACHE[m]) for m in mints if m in _CACHE}
 
 
+def has_cache(mints) -> bool:
+    """True when at least one of ``mints`` already has a snapshot."""
+    with _LOCK:
+        return any(m in _CACHE for m in mints)
+
+
+def _fetch_tokens(mints: list[str]) -> dict[str, dict]:
+    """Token-level market data for mints without a stored pool.
+
+    ``tokens/multi`` returns price, market cap, FDV, reserve and 24h volume for
+    up to 30 addresses in one request. That keeps list pages populated on the
+    credit-capped Demo plan without one resolve call per mint.
+    """
+    if not mints:
+        return {}
+    try:
+        items = _client().get_tokens_multi(mints)
+    except Exception:
+        return {}
+    got = time.time()
+    rows: dict[str, dict] = {}
+    for item in items:
+        mint = item.get("address")
+        if not mint:
+            continue
+        rows[mint] = {
+            "pool_address": None,
+            "price_usd": item.get("price_usd"),
+            "reserve_usd": item.get("reserve_usd"),
+            "market_cap_usd": item.get("market_cap_usd"),
+            "fdv_usd": item.get("fdv_usd"),
+            "volume_24h": item.get("volume_24h"),
+            "trades_24h": None,
+            "traders_24h": None,
+            "change_1h": None,
+            "change_6h": None,
+            "change_24h": None,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "_at": got,
+        }
+    return rows
+
+
+def _fill_token_market(mints: list[str], deadline: Optional[float]) -> None:
+    if not mints:
+        return
+    rows: dict[str, dict] = {}
+    for start in range(0, len(mints), BATCH_SIZE):
+        if deadline is not None and time.time() >= deadline:
+            break
+        rows.update(_fetch_tokens(mints[start:start + BATCH_SIZE]))
+    if not rows:
+        return
+    with _LOCK:
+        for mint, row in rows.items():
+            at = row.pop("_at", time.time())
+            _CACHE[mint] = row
+            _EXPIRY[mint] = at + TTL_SECONDS
+
+
 def _fill_pools(needed: dict[str, str], deadline: Optional[float]) -> None:
     """Fetch ``{mint: pool}`` through ``pools/multi`` in batches."""
     by_pool: dict[str, list[str]] = {}
@@ -236,12 +304,10 @@ def resolve(mint: str) -> Optional[str]:
 
 
 def _resolve_many(mints: list[str], deadline: Optional[float], workers: int = 4) -> None:
-    now = time.time()
     with _LOCK:
-        pending = [
-            m for m in mints
-            if m and m not in _RESOLVED and _EXPIRY.get(m, 0) < now
-        ]
+        # Callers already filter by TTL; do not re-check expiry here, because
+        # a fresh token-level row with no price still needs a pool resolve.
+        pending = [m for m in mints if m and m not in _RESOLVED]
     if not pending:
         return
     if deadline is not None and time.time() >= deadline:
@@ -304,12 +370,20 @@ def _fill_page(pool_hints: dict[str, Optional[str]], deadline: float) -> None:
     unknown: list[str] = []
     with _LOCK:
         for mint, pool in pool_hints.items():
-            if not mint or _EXPIRY.get(mint, 0) >= now:
+            if not mint:
                 continue
+            fresh = _EXPIRY.get(mint, 0) >= now
+            cached = _CACHE.get(mint) or {}
             pool = pool or _RESOLVED.get(mint)
             if pool:
+                if fresh and cached:
+                    continue
                 known[mint] = pool
             else:
+                # A token-level snapshot without a price is not good enough:
+                # keep it eligible for a pool resolve even while its TTL runs.
+                if fresh and cached and cached.get("price_usd") is not None:
+                    continue
                 unknown.append(mint)
 
     if known and _FETCH_LOCK.acquire(blocking=False):
@@ -318,8 +392,23 @@ def _fill_page(pool_hints: dict[str, Optional[str]], deadline: float) -> None:
         finally:
             _FETCH_LOCK.release()
 
+    # Unknown pools: fill price/market cap/reserve/volume for the whole page
+    # in one batched ``tokens/multi`` call (30 mints per request), then resolve
+    # only a few pools for trades/change data. Resolving every mint would cost
+    # one request each and burn the Demo credit cap.
     if unknown:
-        _resolve_many(unknown, deadline)
+        _fill_token_market(unknown, deadline)
+    # Resolve the ones the batched token call could not price, so the few
+    # resolve requests Demo allows are spent where they fix a visible blank.
+    with _LOCK:
+        unpriced = [
+            m for m in unknown
+            if (_CACHE.get(m) or {}).get("price_usd") is None
+        ]
+    if MARKET_CACHE_MAX_RESOLVE > 0:
+        unpriced = unpriced[:MARKET_CACHE_MAX_RESOLVE]
+    if unpriced:
+        _resolve_many(unpriced, deadline)
 
 
 def ensure(pool_hints: dict[str, Optional[str]]) -> None:
@@ -374,7 +463,9 @@ def _loop() -> None:
             pools, missing = _tracked_pairs()
             if pools:
                 ensure(pools)
-            if missing:
+            # Pro keeps the historical sweep. On Demo this would burn the
+            # monthly credits, so pools are only resolved on demand.
+            if missing and MARKET_CACHE_MAX_RESOLVE == 0:
                 now = time.time()
                 with _LOCK:
                     todo = [
@@ -389,11 +480,13 @@ def _loop() -> None:
 
 
 def start() -> None:
-    """Start the background refresher once (no-op without an API key)."""
+    """Start the background refresher once (no-op without a key or when off)."""
     global _THREAD
     if _THREAD and _THREAD.is_alive():
         return
     if not COINGECKO_API_KEY:
+        return
+    if not MARKET_CACHE_BACKGROUND:
         return
     _THREAD = threading.Thread(target=_loop, name="market-cache", daemon=True)
     _THREAD.start()

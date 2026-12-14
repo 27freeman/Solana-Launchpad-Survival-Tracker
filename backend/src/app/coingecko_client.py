@@ -1,4 +1,4 @@
-"""CoinGecko Pro onchain API client.
+"""CoinGecko onchain API client (Pro or free Demo plan).
 
 Endpoints used:
   GET /onchain/networks/solana/dexes                      -> launchpad ids + names
@@ -8,8 +8,8 @@ Endpoints used:
   GET /onchain/networks/solana/pools/{address}/ohlcv/hour -> price/volume candles
   GET /simple/price?ids=solana&vs_currencies=usd          -> SOL/USD price
 
-All requests include the x-cg-pro-api-key header and are paced with
-REQUEST_DELAY_SECONDS to respect rate limits.
+The key header and host follow COINGECKO_PLAN (pro or demo); requests are
+paced with REQUEST_DELAY_SECONDS and retried on 429.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ import requests
 
 from .config import (
     COINGECKO_API_KEY,
+    COINGECKO_API_KEY_HEADER,
     COINGECKO_BASE_URL,
     NETWORK,
     REQUEST_DELAY_SECONDS,
@@ -41,7 +42,7 @@ class CoingeckoClient:
         self.session = requests.Session()
         self.session.headers.update(
             {
-                "x-cg-pro-api-key": self.api_key,
+                COINGECKO_API_KEY_HEADER: self.api_key,
                 "Accept": "application/json",
             }
         )
@@ -51,10 +52,19 @@ class CoingeckoClient:
     # ------------------------------------------------------------------ #
     def _get(self, path: str, params: Optional[Dict[str, Any]] = None) -> Any:
         url = f"{self.base_url}{path}"
-        resp = self.session.get(url, params=params, timeout=30)
-        resp.raise_for_status()
-        time.sleep(self.delay)
-        return resp.json()
+        last: Optional[Exception] = None
+        for attempt in range(3):
+            resp = self.session.get(url, params=params, timeout=30)
+            if resp.status_code == 429:
+                last = requests.HTTPError(
+                    f"GET {path} rate limited: {resp.text[:200]}", response=resp
+                )
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            resp.raise_for_status()
+            time.sleep(self.delay)
+            return resp.json()
+        raise last  # type: ignore[misc]
 
     @staticmethod
     def _parse_ts(value: Any) -> Optional[datetime]:
@@ -129,12 +139,27 @@ class CoingeckoClient:
                     address = entry_id[len("solana_"):] if entry_id.startswith("solana_") else entry_id
             if not address:
                 continue
+
+            def _num(value):
+                try:
+                    return float(value) if value is not None else None
+                except (TypeError, ValueError):
+                    return None
+
+            volume = (attributes.get("volume_usd") or {}).get("h24")
             out.append(
                 {
                     "address": str(address),
                     "name": attributes.get("name"),
                     "symbol": attributes.get("symbol"),
                     "image_url": attributes.get("image_url"),
+                    # Token-level market data: one call covers up to 30 mints,
+                    # including those with no stored pool address.
+                    "price_usd": _num(attributes.get("price_usd")),
+                    "reserve_usd": _num(attributes.get("total_reserve_in_usd")),
+                    "market_cap_usd": _num(attributes.get("market_cap_usd")),
+                    "fdv_usd": _num(attributes.get("fdv_usd")),
+                    "volume_24h": _num(volume),
                 }
             )
         return out

@@ -771,9 +771,13 @@ def fetch_tokens(
     page_rows = [dict(r) for r in rows[start:start + page_size]]
 
     # Serve whatever live-market snapshot is cached and warm the rest behind
-    # the response. Never block a page request on CoinGecko.
+    # the response. On a cold cache do one short, bounded fill first (one
+    # batched request) so the first view is not blank, then never block again.
+    hints = _pool_hints(page_rows)
+    if hints and not market_cache.has_cache(hints):
+        market_cache.ensure_page(hints, budget=1.5)
     _apply_market_derived(page_rows)
-    market_cache.prefetch(_pool_hints(page_rows), budget=5.0)
+    market_cache.prefetch(hints, budget=5.0)
 
     out = []
     for r in page_rows:
@@ -967,9 +971,13 @@ def _find_token_row(mint: str, launchpad: Optional[str] = None) -> Optional[dict
         if not row:
             return None
         raw = dict(row)
-        # Serve cached market values immediately and warm the cache behind.
+        # Serve cached market values immediately; a single token is a cheap
+        # one-call fill, so wait briefly on a cold cache and warm behind.
+        hints = {mint: raw.get("pool")}
+        if not market_cache.has_cache([mint]):
+            market_cache.ensure_page(hints, budget=2.0)
         _apply_market([raw])
-        market_cache.prefetch({mint: raw.get("pool")}, budget=3.0)
+        market_cache.prefetch(hints, budget=3.0)
         return raw
     raise last_error  # type: ignore[misc]
 

@@ -31,7 +31,11 @@ services:
     # To override DATABASE_URL (e.g. Neon/cloud), set it in your host shell
     # or pass `-e DATABASE_URL=...` to `docker compose up`.
     environment:
+      # demo -> api.coingecko.com + x-cg-demo-api-key
+      # pro  -> pro-api.coingecko.com + x-cg-pro-api-key
+      COINGECKO_PLAN: "${COINGECKO_PLAN:-pro}"
       COINGECKO_API_KEY: "${COINGECKO_API_KEY:-}"
+      COINGECKO_API_KEY_HEADER: "${COINGECKO_API_KEY_HEADER:-}"
       HELIUS_API_KEY: "${HELIUS_API_KEY:-}"
       # Defaults to the compose `postgres` service; set DATABASE_URL in the
       # root .env (e.g. a Neon/cloud URL) to override it.
